@@ -1,0 +1,806 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1.0">
+<title>Drone Swarm Defense Grid</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{background:#0a0e1a;color:#c0d0e0;font-family:'Courier New',monospace;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100vh}
+#hud{display:flex;justify-content:space-between;padding:8px 16px;background:linear-gradient(180deg,rgba(10,20,40,0.95),rgba(10,14,26,0.8));border-bottom:1px solid #1a3050;font-size:12px;z-index:10}
+.hud-item{text-align:center}
+.hud-label{color:#406080;font-size:10px;text-transform:uppercase;letter-spacing:2px}
+.hud-val{color:#00ff88;font-size:14px;font-weight:bold}
+.hud-val.warn{color:#ffaa00}
+.hud-val.danger{color:#ff4444}
+#canvas-wrap{flex:1;position:relative;overflow:hidden}
+canvas{display:block;width:100%;height:100%}
+#mode-bar{display:flex;gap:4px;padding:8px 16px;background:rgba(10,14,26,0.95);border-top:1px solid #1a3050;justify-content:center;flex-wrap:wrap}
+.mode-btn{background:#0a1628;border:1px solid #1a3050;color:#6080a0;padding:6px 14px;cursor:pointer;font-family:inherit;font-size:11px;border-radius:4px;transition:all .2s;letter-spacing:1px;text-transform:uppercase}
+.mode-btn:hover{border-color:#3060a0;color:#a0c0e0}
+.mode-btn.active{background:#0a2040;border-color:#00ff88;color:#00ff88;box-shadow:0 0 10px rgba(0,255,136,0.2)}
+#log{position:absolute;bottom:80px;right:16px;width:280px;max-height:180px;overflow-y:auto;font-size:10px;background:rgba(5,10,20,0.9);padding:8px;border:1px solid #1a3050;border-radius:4px;z-index:10;pointer-events:none}
+.log-entry{margin-bottom:3px;opacity:.8}
+.log-entry .ts{color:#406080}
+.log-entry.info{color:#60a0c0}
+.log-entry.warn{color:#ffaa00}
+.log-entry.critical{color:#ff4444}
+#controls{position:absolute;top:60px;left:16px;font-size:10px;z-index:10;display:flex;flex-direction:column;gap:4px}
+.ctrl-row{display:flex;align-items:center;gap:6px}
+.ctrl-row label{color:#406080;min-width:70px}
+.ctrl-row input[type=range]{width:120px;accent-color:#00ff88}
+.ctrl-row .val{color:#00ff88;min-width:30px}
+#swarm-btn{position:absolute;top:60px;right:16px;z-index:10;background:#1a0a0a;border:1px solid #ff4444;color:#ff4444;padding:8px 16px;cursor:pointer;font-family:inherit;font-size:12px;border-radius:4px;letter-spacing:1px}
+#swarm-btn:hover{background:#2a0a0a;box-shadow:0 0 15px rgba(255,68,68,0.3)}
+</style>
+</head>
+<body>
+<div id="app">
+<div id="hud">
+<div class="hud-item"><div class="hud-label">FRIENDLY</div><div class="hud-val" id="h-friendly">0</div></div>
+<div class="hud-item"><div class="hud-label">HOSTILE</div><div class="hud-val" id="h-hostile">0</div></div>
+<div class="hud-item"><div class="hud-label">INTERCEPTED</div><div class="hud-val" id="h-intercepted">0</div></div>
+<div class="hud-item"><div class="hud-label">SWARM WAVE</div><div class="hud-val" id="h-wave">0</div></div>
+<div class="hud-item"><div class="hud-label">DEFENSE SHIELD</div><div class="hud-val" id="h-shield">100%</div></div>
+</div>
+<div id="canvas-wrap">
+<canvas id="c"></canvas>
+<div id="log"></div>
+<div id="controls">
+<div class="ctrl-row"><label>Sweep Speed</label><input type="range" id="sweep-spd" min="1" max="5" value="3" step="1"><span class="val" id="sweep-v">3x</span></div>
+<div class="ctrl-row"><label>Sensitivity</label><input type="range" id="sens" min="1" max="5" value="3" step="1"><span class="val" id="sens-v">3</span></div>
+</div>
+<button id="swarm-btn">⚠ ACTIVATE SWARM</button>
+</div>
+<div id="mode-bar">
+<button class="mode-btn active" data-mode="0">RADAR</button>
+<button class="mode-btn" data-mode="1">INTERCEPT CHAIN</button>
+<button class="mode-btn" data-mode="2">SWARM MAP</button>
+<button class="mode-btn" data-mode="3">WEAPON COMPARE</button>
+</div>
+</div>
+<script>
+(function(){
+"use strict";
+// === Seeded PRNG ===
+function PRNG(s){this.s=s|0}
+PRNG.prototype.next=function(){this.s=(this.s*1664525+1013904223)&0x7fffffff;return this.s};
+PRNG.prototype.float=function(){return this.next()/0x7fffffff};
+PRNG.prototype.range=function(a,b){return a+this.float()*(b-a)};
+
+// === Globals ===
+var canvas=document.getElementById("c"),ctx=canvas.getContext("2d");
+var W,H,dpr;
+var mode=0,sw=3,sens=3;
+var swarmActive=false,swarmWave=0,intercepted=0,friendly=0,hostile=0;
+var shieldHP=100;
+var sweepAngle=0,particles=[],blips=[],swarmBlobs=[],interceptTrails=[],defNodes=[];
+var graphNodes=[],graphEdges=[];
+var weaponData=[];
+var logEntries=[];
+var time=0;
+var prng=new PRNG(42);
+var lastMode=-1,swarmTimer=0,swarmInterval=600;
+
+// === Resize ===
+function resize(){
+dpr=window.devicePixelRatio||1;
+var r=canvas.parentElement.getBoundingClientRect();
+W=r.width;H=r.height;
+canvas.width=W*dpr;canvas.height=H*dpr;
+canvas.style.width=W+"px";canvas.style.height=H+"px";
+ctx.setTransform(dpr,0,0,dpr,0,0);
+}
+window.addEventListener("resize",resize);
+resize();
+
+// === Utility ===
+function clamp(v,a,b){return Math.max(a,Math.min(b,v))}
+function lerp(a,b,t){return a+(b-a)*t}
+function hsl(h,s,l){return"hsl("+h+","+s+"%,"+l+"%)"}
+function dist(x1,y1,x2,y2){return Math.sqrt((x2-x1)*(x2-x1)+(y2-y1)*(y2-y1))}
+
+function addLog(msg,cls){
+cls=cls||"info";
+var now=new Date();
+var ts=now.toTimeString().split(" ")[0];
+logEntries.unshift({ts:ts,msg:msg,cls:cls});
+if(logEntries.length>50)logEntries.pop();
+var el=document.getElementById("log");
+el.innerHTML="";
+for(var i=0;i<Math.min(logEntries.length,20);i++){
+var d=document.createElement("div");
+d.className="log-entry "+logEntries[i].cls;
+d.innerHTML="<span class='ts'>["+logEntries[i].ts+"]</span> "+logEntries[i].msg;
+el.appendChild(d);
+}
+}
+
+// === Init data ===
+function initData(){
+blips=[];
+for(var i=0;i<16;i++){
+blips.push({
+angle:((i*137.508+45)%360)*Math.PI/180,
+radius:0.2+((i%5)/5)*0.6,
+type:i<12?"friendly":"hostile",
+strength:40+i*4,
+phase:prng.range(0,6.28),
+size:3+prng.range(0,4)
+});
+}
+defNodes=[
+{x:W/2,y:H/2-60,type:"AES-A",range:120,active:true},
+{x:W/2-100,y:H/2+80,type:"JTRAM",range:90,active:true},
+{x:W/2+100,y:H/2+80,type:"THAAD",range:100,active:true},
+{x:W/2-150,y:H/2,type:"Stryker",range:60,active:false},
+{x:W/2+150,y:H/2,type:"Patriot",range:110,active:true},
+];
+graphNodes=[];
+for(var i=0;i<12;i++){
+graphNodes.push({
+x:W/2+Math.cos(i*Math.PI*2/12)*150,
+y:H/2+Math.sin(i*Math.PI*2/12)*120,
+vx:0,vy:0,
+label:["HQ","A","B","C","D","E","F","G","H","I","J","K"][i],
+category:i<5?"defense":i<9?"sensor":"weapon",
+hp:100
+});
+}
+for(var i=0;i<graphNodes.length;i++){
+for(var j=i+1;j<graphNodes.length;j++){
+if(prng.float()>0.6)graphEdges.push({a:i,b:j});
+}
+}
+weaponData=[
+{name:"LAZER-1",cost:3,type:"Directed Energy",range:"15km",speed:"c",accuracy:"97%",power:"300kW",target:"Drone",color:"#00ff88"},
+{name:"HELIOS",cost:12,type:"Directed Energy",range:"25km",speed:"c",accuracy:"99%",power:"1MW",target:"Swarm",color:"#00ccff"},
+{name:"CRAST",cost:8,type:"Interceptor",range:"10km",speed:"Mach 2",accuracy:"85%",power:"-",target:"Drone",color:"#ffaa00"},
+{name:"MICRO-V",cost:1,type:"Loitering Mun",range:"5km",speed:"Mach 0.5",accuracy:"70%",power:"-",target:"Swarm",color:"#ff6644"},
+{name:"E-WAVE",cost:2,type:"Jammer",range:"30km",speed:"c",accuracy:"60%",power:"500kW",target:"Signal",color:"#aa66ff"},
+];
+}
+initData();
+
+// === Mode Switching ===
+var modeBtns=document.querySelectorAll(".mode-btn");
+for(var i=0;i<modeBtns.length;i++){
+modeBtns[i].addEventListener("click",function(){
+var m=parseInt(this.getAttribute("data-mode"));
+if(m===mode)return;
+mode=m;
+for(var j=0;j<modeBtns.length;j++)modeBtns[j].classList.remove("active");
+this.classList.add("active");
+addLog("Mode: "+["RADAR","INTERCEPT CHAIN","SWARM MAP","WEAPON COMPARE"][mode],"info");
+});
+}
+
+// Touch swipe
+var touchX=0;
+canvas.addEventListener("touchstart",function(e){touchX=e.touches[0].clientX},{passive:true});
+canvas.addEventListener("touchend",function(e){
+var dx=e.changedTouches[0].clientX-touchX;
+if(Math.abs(dx)<50)return;
+var dir=dx>0?1:-1;
+mode=(mode+dir+4)%4;
+updateModeUI();
+addLog("Swiped to "+["RADAR","INTERCEPT CHAIN","SWARM MAP","WEAPON COMPARE"][mode],"info");
+},{passive:true});
+
+function updateModeUI(){
+for(var i=0;i<modeBtns.length;i++){
+if(parseInt(modeBtns[i].getAttribute("data-mode"))===mode){
+modeBtns[i].classList.add("active");
+}else{
+modeBtns[i].classList.remove("active");
+}
+}
+}
+
+// Controls
+document.getElementById("sweep-spd").addEventListener("input",function(){
+sw=parseInt(this.value);
+document.getElementById("sweep-v").textContent=sw+"x";
+});
+document.getElementById("sens").addEventListener("input",function(){
+sens=parseInt(this.value);
+document.getElementById("sens-v").textContent=sens;
+});
+
+// Swarm button
+document.getElementById("swarm-btn").addEventListener("click",function(){
+swarmActive=!swarmActive;
+if(swarmActive){
+swarmWave++;
+swarmTimer=0;
+hostile+=8+swarmWave*2;
+friendly+=Math.ceil((8+swarmWave*2)/3);
+addLog("SWARM WAVE "+swarmWave+": "+(8+swarmWave*2)+" drones incoming!","critical");
+this.style.background="#2a0a0a";
+this.textContent="SWARM ACTIVE";
+for(var i=0;i<8+swarmWave*2;i++){
+swarmBlobs.push({
+x:W*0.1+prng.float()*W*0.8,
+y:-20-prng.float()*50,
+targetX:W/2+prng.range(-200,200),
+targetY:H*0.3+prng.range(0,H*0.4),
+speed:0.5+prng.float()*1.5,
+size:2+prng.range(0,3),
+trail:[],
+intercepted:false,
+hp:1
+});
+}
+}else{
+document.getElementById("swarm-btn").style.background="#1a0a0a";
+document.getElementById("swarm-btn").textContent="⚠ ACTIVATE SWARM";
+addLog("Swarm threat neutralized","info");
+}
+});
+
+// === Radar Mode ===
+function drawRadar(){
+var cx=W/2,cy=H/2+20;
+var maxR=Math.min(W,H)*0.38;
+var sweepSpd=0.003*sw/3;
+
+ctx.clearRect(0,0,W,H);
+// Grid background
+ctx.strokeStyle="rgba(30,60,90,0.15)";
+ctx.lineWidth=0.5;
+for(var gx=0;gx<W;gx+=40){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}
+for(var gy=0;gy<H;gy+=40){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke();}
+
+// Radar circles
+ctx.strokeStyle="rgba(20,50,80,0.4)";
+ctx.lineWidth=1;
+for(var r=0;r<4;r++){
+ctx.beginPath();
+ctx.arc(cx,cy,(r+1)*maxR/4,0,Math.PI*2);
+ctx.stroke();
+}
+// Cross lines
+ctx.strokeStyle="rgba(20,50,80,0.3)";
+ctx.beginPath();ctx.moveTo(cx-maxR,cy);ctx.lineTo(cx+maxR,cy);ctx.stroke();
+ctx.beginPath();ctx.moveTo(cx,cy-maxR);ctx.lineTo(cx,cy+maxR);ctx.stroke();
+ctx.save();
+ctx.translate(cx,cy);ctx.rotate(Math.PI/4);
+ctx.beginPath();ctx.moveTo(-maxR,0);ctx.lineTo(maxR,0);ctx.stroke();
+ctx.restore();
+ctx.save();
+ctx.translate(cx,cy);ctx.rotate(-Math.PI/4);
+ctx.beginPath();ctx.moveTo(-maxR,0);ctx.lineTo(maxR,0);ctx.stroke();
+ctx.restore();
+
+// Sweep trail (wedge)
+sweepAngle+=sweepSpd;
+var trailSegs=40;
+for(var i=0;i<trailSegs;i++){
+var a=sweepAngle-i*sweepSpd*2;
+var op=(1-i/trailSegs)*0.08;
+if(op<=0)continue;
+ctx.beginPath();
+ctx.moveTo(0,0);
+ctx.arc(0,0,maxR,a,a-sweepSpd*2,1);
+ctx.closePath();
+ctx.fillStyle="rgba(0,255,136,"+op+")";
+ctx.fill();
+}
+
+// Sweep line
+ctx.beginPath();
+ctx.moveTo(0,0);
+ctx.lineTo(Math.cos(sweepAngle)*maxR,Math.sin(sweepAngle)*maxR);
+ctx.strokeStyle="rgba(0,255,136,0.8)";
+ctx.lineWidth=2;
+ctx.stroke();
+
+// Draw blips on radar
+ctx.save();ctx.translate(cx,cy);
+for(var i=0;i<blips.length;i++){
+var b=blips[i];
+var aDiff=Math.abs(((sweepAngle%(Math.PI*2))-b.angle+Math.PI*3)%(Math.PI*2)-Math.PI);
+var threshold=0.3/(sens/3);
+if(aDiff<threshold){
+var bright=(1-aDiff/threshold)*0.9;
+var px=Math.cos(b.angle)*b.radius*maxR;
+var py=Math.sin(b.angle)*b.radius*maxR;
+var pulse=Math.sin(time*0.05+b.phase)*0.3+0.7;
+var col=b.type==="friendly"?"rgba(0,255,136,":"rgba(255,80,80,";
+ctx.beginPath();
+ctx.arc(px,py,b.size*(1+0.3*pulse),0,Math.PI*2);
+ctx.fillStyle=col+(bright*pulse)+")";
+ctx.fill();
+// Glow
+ctx.beginPath();
+ctx.arc(px,py,b.size*3,0,Math.PI*2);
+ctx.fillStyle=col+(bright*pulse*0.2)+")";
+ctx.fill();
+}
+}
+ctx.restore();
+
+// Defense nodes
+for(var i=0;i<defNodes.length;i++){
+var dn=defNodes[i];
+if(!dn.active)continue;
+var dx=dn.x-cx,dy=dn.y-cy;
+var d=Math.sqrt(dx*dx+dy*dy);
+if(d<maxR){
+// Range circle
+ctx.beginPath();
+ctx.arc(dn.x,dn.y,dn.range,0,Math.PI*2);
+ctx.strokeStyle="rgba(0,100,200,0.2)";
+ctx.lineWidth=1;
+ctx.setLineDash([3,3]);
+ctx.stroke();
+ctx.setLineDash([]);
+}
+// Node icon
+ctx.fillStyle=dn.type==="AES-A"?"#00ff88":dn.type==="JTRAM"?"#ffaa00":"#00ccff";
+ctx.beginPath();
+ctx.arc(dn.x,dn.y,5,0,Math.PI*2);
+ctx.fill();
+ctx.fillStyle="#8090a0";
+ctx.font="8px monospace";
+ctx.fillText(dn.type,dn.x+8,dn.y);
+}
+
+// Swarm blobs
+for(var i=swarmBlobs.length-1;i>=0;i--){
+var sb=swarmBlobs[i];
+if(sb.intercepted)continue;
+var sbx=sb.x-cx,sby=sb.y-cy;
+var sbd=Math.sqrt(sbx*sbx+sby*sby);
+if(sbd<maxR){
+var sbBright=0.5+Math.sin(time*0.1+i)*0.3;
+ctx.beginPath();
+ctx.arc(sb.x,sb.y,sb.size*2,0,Math.PI*2);
+ctx.fillStyle="rgba(255,100,50,"+sbBright+")";
+ctx.fill();
+// Trail
+for(var t=0;t<sb.trail.length;t++){
+var tp=sb.trail[t];
+ctx.beginPath();
+ctx.arc(tp.x,tp.y,sb.size*(t/sb.trail.length)*0.5,0,Math.PI*2);
+ctx.fillStyle="rgba(255,100,50,"+(0.2*(t/sb.trail.length))+")";
+ctx.fill();
+}
+}
+}
+
+// Radar border
+ctx.beginPath();
+ctx.arc(cx,cy,maxR+1,0,Math.PI*2);
+ctx.strokeStyle="rgba(0,255,136,0.5)";
+ctx.lineWidth=2;
+ctx.stroke();
+
+// Shield ring
+if(shieldHP>0){
+ctx.beginPath();
+ctx.arc(cx,cy,maxR+5,-Math.PI/2,-Math.PI/2+Math.PI*2*(shieldHP/100));
+ctx.strokeStyle=shieldHP>50?"rgba(0,255,136,0.6)":shieldHP>25?"rgba(255,170,0,0.6)":"rgba(255,68,68,0.6)";
+ctx.lineWidth=3;
+ctx.stroke();
+}
+}
+
+// === Intercept Chain Mode ===
+function drawInterceptChain(){
+ctx.clearRect(0,0,W,H);
+// Background
+ctx.strokeStyle="rgba(30,60,90,0.1)";
+ctx.lineWidth=0.5;
+for(var gx=0;gx<W;gx+=30){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}
+for(var gy=0;gy<H;gy+=30){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke();}
+
+var stages=["DETECT","TRACK","ENGAGE","DESTROY"];
+var stageColors=["#00ff88","#00ccff","#ffaa00","#ff4444"];
+var startX=W*0.1,endX=W*0.9;
+var stageW=(endX-startX)/3;
+var centerY=H*0.5;
+
+// Draw stages
+for(var i=0;i<4;i++){
+var sx=startX+i*stageW;
+// Stage box
+ctx.fillStyle="rgba(10,20,40,0.8)";
+ctx.strokeStyle=stageColors[i];
+ctx.lineWidth=2;
+ctx.fillRect(sx+10,centerY-80,stageW-20,160);
+ctx.strokeRect(sx+10,centerY-80,stageW-20,160);
+
+// Stage label
+ctx.fillStyle=stageColors[i];
+ctx.font="bold 14px monospace";
+ctx.textAlign="center";
+ctx.fillText(stages[i],sx+stageW/2,centerY-50);
+
+// Icon
+ctx.fillStyle=stageColors[i];
+ctx.font="30px monospace";
+var icons=["📡","👁","🚀","💥"];
+ctx.fillText(icons[i],sx+stageW/2,centerY-10);
+
+// Stats
+ctx.font="10px monospace";
+ctx.fillStyle="#6080a0";
+var stats=["Range: 30km","TLE: 2s","Engage: 5","Kill: 97%"];
+ctx.fillText(stats[i],sx+stageW/2,centerY+30);
+ctx.fillText("Status: "+(i<=swarmWave%4?"ACTIVE":"READY"),sx+stageW/2,centerY+50);
+}
+
+// Connecting lines with particles
+for(var i=0;i<3;i++){
+var fromX=startX+(i+1)*stageW-10;
+var toX=startX+(i+1)*stageW+10;
+// Line
+ctx.strokeStyle=stageColors[i]+"40";
+ctx.lineWidth=2;
+ctx.setLineDash([4,4]);
+ctx.beginPath();ctx.moveTo(fromX,centerY);ctx.lineTo(toX,centerY);ctx.stroke();
+ctx.setLineDash([]);
+
+// Flowing particles
+for(var p=0;p<5;p++){
+var t=((time*0.02+p/5+i*0.3)%1);
+var px=lerp(fromX,toX,t);
+ctx.beginPath();
+ctx.arc(px,centerY,2,0,Math.PI*2);
+ctx.fillStyle=stageColors[i];
+ctx.fill();
+// Glow
+ctx.beginPath();
+ctx.arc(px,centerY,6,0,Math.PI*2);
+ctx.fillStyle=stageColors[i]+"20";
+ctx.fill();
+}
+
+// Arrow
+ctx.fillStyle=stageColors[i];
+ctx.beginPath();
+ctx.moveTo(toX-5,centerY-5);
+ctx.lineTo(toX+5,centerY);
+ctx.lineTo(toX-5,centerY+5);
+ctx.fill();
+}
+
+// Add intercept trails
+for(var i=0;i<interceptTrails.length;i++){
+var it=interceptTrails[i];
+if(it.life<=0)continue;
+it.life-=0.02;
+ctx.beginPath();
+ctx.moveTo(it.x1,it.y1);
+ctx.lineTo(it.x2,it.y2);
+ctx.strokeStyle="rgba(255,200,50,"+it.life+")";
+ctx.lineWidth=2;
+ctx.stroke();
+// Explosion at target
+if(it.life<0.5){
+ctx.beginPath();
+ctx.arc(it.x2,it.y2,(1-it.life)*20,0,Math.PI*2);
+ctx.fillStyle="rgba(255,100,50,"+(1-it.life)*0.5+")";
+ctx.fill();
+}
+}
+
+// Ambient particles
+for(var i=0;i<particles.length;i++){
+var p=particles[i];
+p.x+=p.vx;p.y+=p.vy;
+if(p.x<0||p.x>W)p.vx*=-1;
+if(p.y<0||p.y>H)p.vy*=-1;
+ctx.beginPath();
+ctx.arc(p.x,p.y,1,0,Math.PI*2);
+ctx.fillStyle="rgba(100,160,200,0.3)";
+ctx.fill();
+}
+
+ctx.textAlign="left";
+}
+
+// === Swarm Map Mode ===
+function drawSwarmMap(){
+ctx.clearRect(0,0,W,H);
+// Background grid
+ctx.strokeStyle="rgba(30,60,90,0.08)";
+ctx.lineWidth=0.5;
+for(var gx=0;gx<W;gx+=40){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}
+for(var gy=0;gy<H;gy+=40){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke();}
+
+// Force-directed simulation (simplified)
+for(var i=0;i<graphNodes.length;i++){
+var n=graphNodes[i];
+// Gentle attraction to center
+var dx=W/2-n.x,dy=H/2-n.y;
+n.vx+=dx*0.0001;
+n.vy+=dy*0.0001;
+// Repulsion from other nodes
+for(var j=0;j<graphNodes.length;j++){
+if(j===i)continue;
+var d=dist(n.x,n.y,graphNodes[j].x,graphNodes[j].y);
+if(d<100&&d>1){
+var f=50/d;
+n.vx+=(n.x-graphNodes[j].x)/d*f*0.1;
+n.vy+=(n.y-graphNodes[j].y)/d*f*0.1;
+}
+}
+n.vx*=0.95;n.vy*=0.95;
+n.x+=n.vx;n.y+=n.vy;
+n.x=clamp(n.x,30,W-30);
+n.y=clamp(n.y,80,H-100);
+}
+
+// Draw edges
+for(var i=0;i<graphEdges.length;i++){
+var e=graphEdges[i];
+var na=graphNodes[e.a],nb=graphNodes[e.b];
+ctx.strokeStyle="rgba(60,120,180,0.15)";
+ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(na.x,na.y);ctx.lineTo(nb.x,nb.y);ctx.stroke();
+
+// Flow particles on edges
+for(var p=0;p<2;p++){
+var t=(time*0.005+p/2+e.a*0.1)%1;
+var px=lerp(na.x,nb.x,t),py=lerp(na.y,nb.y,t);
+ctx.beginPath();ctx.arc(px,py,1.5,0,Math.PI*2);
+ctx.fillStyle="rgba(0,200,150,0.4)";
+ctx.fill();
+}
+}
+
+// Draw nodes
+for(var i=0;i<graphNodes.length;i++){
+var n=graphNodes[i];
+var col=n.category==="defense"?"#00ff88":n.category==="sensor"?"#00ccff":"#ffaa00";
+// Node
+ctx.beginPath();
+ctx.arc(n.x,n.y,8,0,Math.PI*2);
+ctx.fillStyle=col+"80";
+ctx.fill();
+ctx.strokeStyle=col;
+ctx.lineWidth=1.5;
+ctx.stroke();
+// Label
+ctx.fillStyle="#8090a0";
+ctx.font="9px monospace";
+ctx.textAlign="center";
+ctx.fillText(n.label,n.x,n.y-14);
+// HP bar
+var hpW=20;
+ctx.fillStyle="#1a2a3a";
+ctx.fillRect(n.x-hpW/2,n.y+12,hpW,3);
+ctx.fillStyle=n.hp>50?"#00ff88":"#ff4444";
+ctx.fillRect(n.x-hpW/2,n.y+12,hpW*n.hp/100,3);
+}
+ctx.textAlign="left";
+
+// Swarm blobs on map
+for(var i=0;i<swarmBlobs.length;i++){
+var sb=swarmBlobs[i];
+if(sb.intercepted)continue;
+ctx.beginPath();
+ctx.arc(sb.x,sb.y,sb.size,0,Math.PI*2);
+ctx.fillStyle="rgba(255,80,50,0.7)";
+ctx.fill();
+}
+}
+
+// === Weapon Compare Mode ===
+function drawWeaponCompare(){
+ctx.clearRect(0,0,W,H);
+// Background
+ctx.strokeStyle="rgba(30,60,90,0.1)";
+ctx.lineWidth=0.5;
+for(var gx=0;gx<W;gx+=30){ctx.beginPath();ctx.moveTo(gx,0);ctx.lineTo(gx,H);ctx.stroke();}
+for(var gy=0;gy<H;gy+=30){ctx.beginPath();ctx.moveTo(0,gy);ctx.lineTo(W,gy);ctx.stroke();}
+
+// Title
+ctx.fillStyle="#00ff88";
+ctx.font="bold 16px monospace";
+ctx.textAlign="center";
+ctx.fillText("ANTI-DRONE WEAPON COMPARISON",W/2,30);
+
+// Draw comparison table
+var startY=60;
+var colW=W/6;
+var metrics=["COST","RANGE","SPEED","ACCURACY","POWER","TARGET"];
+var metricKeys=["cost","range","speed","accuracy","power","target"];
+
+// Header
+ctx.fillStyle="#00ff88";
+ctx.font="bold 11px monospace";
+ctx.textAlign="center";
+ctx.fillText("WEAPON",colW*0.5,startY);
+for(var i=0;i<metrics.length;i++){
+ctx.fillText(metrics[i],colW*(i+1.5),startY);
+}
+
+// Horizontal line
+ctx.strokeStyle="#1a3050";
+ctx.lineWidth=1;
+ctx.beginPath();ctx.moveTo(colW,startY+5);ctx.lineTo(W,startY+5);ctx.stroke();
+
+// Weapon rows
+var rowH=35;
+for(var i=0;i<weaponData.length;i++){
+var w=weaponData[i];
+var ry=startY+20+i*rowH;
+// Name
+ctx.fillStyle=w.color;
+ctx.font="bold 10px monospace";
+ctx.textAlign="left";
+ctx.fillText(w.name,colW*0.5+5,ry+14);
+
+// Values with mini bars
+for(var j=0;j<metrics.length;j++){
+var vx=colW*(j+1.5)+5;
+ctx.font="9px monospace";
+ctx.fillStyle="#6080a0";
+ctx.textAlign="center";
+var val=w[metricKeys[j]];
+
+// Parse numeric values for bar display
+if(metricKeys[j]==="cost"){
+var valNum=parseInt(val);
+ctx.fillText(val+"M",vx,ry+14);
+var bw=Math.min(valNum/12*80,80);
+ctx.fillStyle=w.color+"40";
+ctx.fillRect(colW*(j+1.5)+15,ry+18,bw,4);
+}else if(metricKeys[j]==="accuracy"){
+var valNum=parseInt(val);
+ctx.fillText(val,vx,ry+14);
+ctx.fillStyle=valNum>90?"#00ff88":valNum>70?"#ffaa00":"#ff4444";
+ctx.fillRect(colW*(j+1.5)+15,ry+18,valNum*0.7,4);
+}else{
+ctx.fillText(val,vx,ry+14);
+}
+}
+// Row separator
+ctx.strokeStyle="rgba(26,48,80,0.3)";
+ctx.lineWidth=0.5;
+ctx.beginPath();ctx.moveTo(0,ry+20);ctx.lineTo(W,ry+20);ctx.stroke();
+}
+
+// Animated particles between weapons
+for(var i=0;i<8;i++){
+var t=(time*0.003+i/8)%1;
+var px=lerp(colW*0.5,W*0.9,t);
+var py=startY+20+Math.sin(time*0.05+i)*30;
+ctx.beginPath();
+ctx.arc(px,py,1.5,0,Math.PI*2);
+ctx.fillStyle="rgba(0,200,255,0.3)";
+ctx.fill();
+}
+
+// Defense status box
+ctx.fillStyle="rgba(10,20,40,0.8)";
+ctx.strokeStyle=shieldHP>50?"#00ff88":shieldHP>25?"#ffaa00":"#ff4444";
+ctx.lineWidth=2;
+var bx=W-260,by=H-180,bw=240,bh=160;
+ctx.fillRect(bx,by,bw,bh);
+ctx.strokeRect(bx,by,bw,bh);
+
+ctx.fillStyle=shieldHP>50?"#00ff88":shieldHP>25?"#ffaa00":"#ff4444";
+ctx.font="bold 12px monospace";
+ctx.textAlign="left";
+ctx.fillText("DEFENSE STATUS",bx+10,by+20);
+
+ctx.fillStyle="#6080a0";
+ctx.font="10px monospace";
+ctx.fillText("Shield Integrity: "+shieldHP+"%",bx+10,by+40);
+ctx.fillText("Active Batteries: "+defNodes.filter(function(n){return n.active}).length+"/"+defNodes.length,bx+10,by+58);
+ctx.fillText("Threat Level: "+(swarmActive?"CRITICAL":"ELEVATED"),bx+10,by+76);
+ctx.fillText("Intercept Rate: "+(intercepted>0?Math.round(intercepted/hostile*100):0)+"%",bx+10,by+94);
+ctx.fillText("Wave: "+swarmWave+" | DPS: "+(swarmActive?Math.floor(150+swarmWave*20):0),bx+10,by+112);
+ctx.fillText("Swarm Size: "+swarmBlobs.filter(function(s){return!s.intercepted}).length+" drones",bx+10,by+130);
+
+ctx.textAlign="left";
+}
+
+// === Update swarm blobs ===
+function updateSwarm(){
+if(!swarmActive)return;
+swarmTimer++;
+for(var i=swarmBlobs.length-1;i>=0;i--){
+var sb=swarmBlobs[i];
+if(sb.intercepted){
+sb.trail.push({x:sb.x,y:sb.y});
+if(sb.trail.length>10)sb.trail.shift();
+continue;
+}
+sb.trail.push({x:sb.x,y:sb.y});
+if(sb.trail.length>15)sb.trail.shift();
+var dx=sb.targetX-sb.x,dy=sb.targetY-sb.y;
+var d=Math.sqrt(dx*dx+dy*dy);
+if(d<10){
+sb.intercepted=true;
+intercepted++;
+shieldHP=Math.min(100,shieldHP+2);
+// Add intercept trail
+interceptTrails.push({
+x1:sb.x+prng.range(-50,50),y1:sb.y-50,
+x2:sb.x,y2:sb.y,
+life:1
+});
+// Find nearest defense node
+for(var j=0;j<defNodes.length;j++){
+var dn=defNodes[j];
+if(dist(sb.x,sb.y,dn.x,dn.y)<dn.range){
+interceptTrails.push({
+x1:dn.x,y1:dn.y,
+x2:sb.x,y2:sb.y,
+life:0.8
+});
+addLog("INTERCEPT: "+sb.x.toFixed(0)+","+sb.y.toFixed(0),"info");
+break;
+}
+}
+}
+sb.x+=dx/d*sb.speed;
+sb.y+=dy/d*sb.speed;
+}
+// Remove old intercepted blobs
+swarmBlobs=swarmBlobs.filter(function(s){
+return!s.intercepted||s.trail.length>0;
+});
+// Shield decay
+shieldHP-=0.01;
+if(shieldHP<=0){
+shieldHP=0;
+addLog("SHIELD BREACHED!","critical");
+}
+// Wave timer
+if(swarmTimer>swarmInterval){
+swarmActive=false;
+document.getElementById("swarm-btn").style.background="#1a0a0a";
+document.getElementById("swarm-btn").textContent="⚠ ACTIVATE SWARM";
+addLog("Swarm wave complete. All drones intercepted.","info");
+}
+}
+
+// === Ambient particles ===
+function updateAmbient(){
+while(particles.length<20){
+particles.push({x:Math.random()*W,y:Math.random()*H,vx:(Math.random()-0.5)*0.3,vy:(Math.random()-0.5)*0.3});
+}
+}
+
+// === Main Loop ===
+function loop(){
+time++;
+updateAmbient();
+updateSwarm();
+
+if(mode===0)drawRadar();
+else if(mode===1)drawInterceptChain();
+else if(mode===2)drawSwarmMap();
+else if(mode===3)drawWeaponCompare();
+
+// Update HUD
+document.getElementById("h-friendly").textContent=friendly;
+document.getElementById("h-hostile").textContent=hostile;
+document.getElementById("h-intercepted").textContent=intercepted;
+var wEl=document.getElementById("h-wave");
+wEl.textContent=swarmWave;
+wEl.className="hud-val"+(swarmActive?" warn":"");
+var sEl=document.getElementById("h-shield");
+sEl.textContent=shieldHP.toFixed(0)+"%";
+sEl.className="hud-val"+(shieldHP>50?"":shieldHP>25?" warn":" danger");
+
+requestAnimationFrame(loop);
+}
+
+// Start
+addLog("System initialized","info");
+addLog("Defense Grid Online","info");
+addLog("4 modes: Radar, Intercept, Swarm Map, Weapon Compare","info");
+addLog("Press ACTIVATE SWARM to begin","warn");
+loop();
+})();
+</script>
+</body>
+</html>
